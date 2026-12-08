@@ -31,7 +31,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.2.2"
 
 # --------------------------------------------------------------------------
 # text normalisation and tokenisation
@@ -280,12 +280,18 @@ def _reconstruct_inverted(inv) -> str:
 
 
 def _clean_doi(doi) -> str:
+    """Normalise a DOI: drop resolver prefixes, trailing punctuation, case."""
     if not doi:
         return ""
     s = str(doi).strip()
     s = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:\s*)", "", s, flags=re.I)
-    s = s.strip().strip(".")
-    return s if re.fullmatch(r"10\.\d{4,9}/\S+", s) else ""
+    s = s.strip().strip(".,;:)]}\"'").strip()
+    s = s.lower()
+    m = re.match(r"(10\.\d{4,9}/\S+)", s)
+    if not m:
+        return ""
+    # trailing prose after a DOI (e.g. "10.1/x (2021)") must not enter the id
+    return re.split(r"\s", m.group(1))[0].rstrip(".,;:)]}\"'")
 
 
 def _doi_list(v) -> list:
@@ -809,6 +815,39 @@ def iter_files(root: Path):
             yield p
 
 
+def normalize_record(rec):
+    """Final pass over a record: normalise DOI/PMID/year/authors, refresh id+quality."""
+    if not isinstance(rec, dict):
+        return rec
+    rec["doi"] = _clean_doi(rec.get("doi"))
+    if not rec["doi"]:
+        m = re.search(r"10\.\d{4,9}/[^\s\"'<>]+", str(rec.get("url", "")))
+        if m:
+            rec["doi"] = _clean_doi(m.group(0))
+    pmid = str(rec.get("pmid") or "").strip()
+    rec["pmid"] = re.sub(r"\D", "", pmid) if pmid else ""
+    rec["year"] = _year_of(rec.get("year"))
+    rec["title"] = re.sub(r"\s+", " ", strip_tags(rec.get("title", ""))).strip(" .")
+    authors, seen = [], set()
+    for a in rec.get("authors") or []:
+        s = strip_tags(str(a)).strip(" ,;")
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            authors.append(s)
+    rec["authors"] = authors[:100]
+    rec["venue"] = strip_tags(rec.get("venue", ""))
+    kws, seen_kw = [], set()
+    for k in rec.get("keywords") or []:
+        s = strip_tags(str(k)).strip()
+        if s and s.lower() not in seen_kw:
+            seen_kw.add(s.lower())
+            kws.append(s)
+    rec["keywords"] = kws[:40]
+    rec["id"] = _make_id(rec)
+    rec["quality"] = _quality(rec)
+    return rec
+
+
 def build_corpus(roots, extra_records=None, log=None):
     """Read every supported file under *roots*. Returns (records, scan_report)."""
     records, scan = [], {"scanned": [], "parsed": {}, "unreadable": [], "unsupported": []}
@@ -841,6 +880,7 @@ def build_corpus(roots, extra_records=None, log=None):
                 scan["unreadable"].append({"path": str(p), "reason": "no extractable text (scanned PDF? OCR needed)"})
                 continue
             for r in recs:
+                r = normalize_record(r)
                 r["_idx"] = idx
                 idx += 1
                 records.append(r)
@@ -848,6 +888,7 @@ def build_corpus(roots, extra_records=None, log=None):
                 scan["parsed"][str(p)] = len(recs)
     if extra_records:
         for r in extra_records:
+            r = normalize_record(r)
             r.setdefault("source", {"path": "<agent-supplied>", "kind": "extra", "locator": "extra-json"})
             r["_idx"] = idx
             idx += 1
@@ -911,7 +952,39 @@ class Index:
 # query planning
 # --------------------------------------------------------------------------
 
-_CONCEPT_SPLIT = re.compile(r"[,;:\(\)\[\]\u3001\u3002\uff0c\uff1b\uff1a\uff08\uff09]|(?:\band\b|\bwith\b|\bfor\b|\busing\b)", re.I)
+_CONCEPT_SPLIT = re.compile(
+    r"[,;:\(\)\[\]\u3001\u3002\uff0c\uff1b\uff1a\uff08\uff09]"
+    r"|(?:\bcompared\s+(?:with|to)\b|\bversus\b|\bvs\.?\b|\band\s+what\b"
+    r"|\bwhat\s+limits\b|\bin\s+contrast\s+(?:to|with)\b|\bas\s+well\s+as\b"
+    r"|\bsuch\s+as\b|\bbased\s+on\b|\bwith\s+respect\s+to\b"
+    r"|\band\b|\bwith\b|\bfor\b|\busing\b|\bfrom\b|\binto\b)", re.I)
+
+_LEAD_FILLER = re.compile(
+    r"^(?:how|what|why|which|when|where|who|whom|whose|do|does|did|is|are|was|were|"
+    r"can|could|should|would|will|shall|may|might|the|a|an|their|its|our|this|these|"
+    r"those|there|here)\b[\s,:\-]*", re.I)
+_TRAIL_FILLER = re.compile(r"[\s,:\-]+(?:and|or|with|for|to|of|in|on|the|a|an)$", re.I)
+
+
+def clean_segment(seg):
+    """Strip question fillers from a concept segment and reject non-concepts."""
+    s = norm(seg)
+    guard = 0
+    while guard < 4:
+        nxt = _LEAD_FILLER.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+        guard += 1
+    s = _TRAIL_FILLER.sub("", s).strip(" ,;:-")
+    toks = content_tokens(s)
+    if not (2 <= len(toks) <= 12):
+        return ""
+    if all(t.isdigit() for t in toks):
+        return ""
+    if re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", s):
+        return s
+    return " ".join(toks)
 
 
 def plan_queries(question, lexicon: Lexicon, case_terms=None):
@@ -933,24 +1006,38 @@ def plan_queries(question, lexicon: Lexicon, case_terms=None):
     # q0: the whole question, stopwords removed (keeps precision on the exact ask)
     add(question, 1.0, "full research question, stopwords dropped", "case_input")
 
-    # concept segmentation
-    segments = [s.strip() for s in _CONCEPT_SPLIT.split(question) if s and len(s.strip()) > 2]
+    # canonical concepts first (English, abbreviation or Chinese surface forms)
     concepts = []
     qn = " " + question + " "
-    # detect canonical concepts from any surface form (English, abbreviation or Chinese)
     for variant, canon in sorted(lexicon.alias.items(), key=lambda kv: -len(kv[0])):
         if variant and (variant in question or f" {variant} " in qn) and canon not in concepts:
             concepts.append(canon)
+
+    # sentence fragments -> clean concept segments
+    segments = [s for s in _CONCEPT_SPLIT.split(question) if s and len(s.strip()) > 2]
+    seg_concepts = []
     for seg in segments:
-        if seg not in concepts and len(content_tokens(seg)) >= 1:
-            concepts.append(seg)
-    # de-overlap: drop segments contained in an already matched canonical concept
-    filtered = []
-    for c in concepts:
-        if any(c != o and c in o for o in filtered):
+        s = clean_segment(seg)
+        if not s:
             continue
-        filtered.append(c)
-    concepts = filtered[:8]
+        key = frozenset(content_tokens(s))
+        if any(key <= frozenset(content_tokens(c)) for c in concepts + seg_concepts):
+            continue
+        superseded = False
+        for i, old in enumerate(seg_concepts):
+            old_key = frozenset(content_tokens(old))
+            if old_key < key:
+                seg_concepts[i] = s
+                superseded = True
+                break
+        if not superseded:
+            seg_concepts.append(s)
+    for c in seg_concepts:
+        if len(concepts) >= 8:
+            break
+        if c not in concepts:
+            concepts.append(c)
+    concepts = concepts[:8]
 
     for c in concepts:
         add(c, 0.85, "concept segment isolated from the question", "concept")
@@ -961,7 +1048,7 @@ def plan_queries(question, lexicon: Lexicon, case_terms=None):
 
     if case_terms:
         for t in case_terms:
-            add(str(t), 0.9, "term supplied by the case input", "case_input")
+            add(str(t), 1.0, "query/term supplied by the case input", "case_query")
 
     # abbreviations inside the question -> long form query
     for tok in content_tokens(question):
@@ -1073,7 +1160,13 @@ _ALIASES = {
     "results": ["results", "candidates", "papers", "documents", "records", "ranked_results",
                 "retrieved", "items", "hits", "literature", "top_k", "retrieval_results",
                 "检索结果", "候选文献", "候选集", "文献列表", "结果集"],
-    "queries": ["queries", "query_plan", "search_log", "query_log", "search_steps", "trace_queries",
+    "query_plan": ["query_plan", "queryplan", "search_plan", "iteration_log", "iteration_plan",
+                   "iterations", "workflow_plan", "查询规划", "迭代计划", "迭代记录"],
+    "quality_checks": ["quality_checks", "quality_check", "quality_audit", "quality",
+                       "质量检查", "质量核对"],
+    "workflow": ["workflow", "workflow_files", "import_state", "incremental_import",
+                 "工作流", "增量导入"],
+    "queries": ["queries", "search_log", "query_log", "search_steps", "trace_queries",
                 "查询计划", "检索步骤", "查询记录"],
     "evidence": ["evidence", "evidence_log", "sources", "provenance", "citations", "references",
                  "source_trace", "justification", "证据", "证据记录", "来源", "溯源"],

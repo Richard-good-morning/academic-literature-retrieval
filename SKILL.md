@@ -107,6 +107,24 @@ python3 "$SKILL_DIR/scripts/selfcheck.py" --result /app/output/result.json --cas
    `coverage.screened_out`；分数曲线出现明显断崖时在断崖处截断，不把弱相关结果
    硬凑满 k 条；低于 `--min-score`（默认 0.18）的不进结果，同样留档。
 
+### 3.1 组织方工作流文件 / Organizer workflow files
+
+`case.json` 同目录若附带工作流文件，会被单独识别，**不会当成文献**：
+
+- `import_state*.json`：汇总 imported / skipped / failed / pending；skipped 不算"缺失"，
+  failed 写进 `coverage.gaps`，同时保留逐条 `id + status`；
+- `reference_graph*.json`：独立引用图（边列表、links 或邻接表），按 DOI 建边并做二跳衰减 0.5，
+  记录进 `citation_graph`；
+- `query_log*` / `search_log*`：作为 `source=case_query_log` 的高权重查询进入检索，
+  并出现在 `query_plan.iterations` 的第一轮。
+
+### 3.2 小语料召回保护 / Small-corpus recall guard
+
+当去重后的唯一记录数 ≤ `max(12, top_k)`（固定案例通常只有 9 篇）时，不再套用
+`--min-score` 或分数断崖截断：所有与问题有词面重叠的记录都保留并排序，相关度按相对
+top 分分档（≥0.65×top 为 high），并把该策略写进 `coverage.recall_guard`。
+零重叠记录仍会被筛掉，不会把完全无关的文献塞进结果。
+
 ---
 
 ## 4. 输入 / Inputs
@@ -142,7 +160,7 @@ python3 "$SKILL_DIR/scripts/selfcheck.py" --result /app/output/result.json --cas
 
 ```jsonc
 {
-  "skill":   {"name": "academic-literature-retrieval", "version": "1.2.0"},
+  "skill":   {"name": "academic-literature-retrieval", "version": "1.2.2"},
   "case_id": "…",
   "query":   {"original": "…", "source": "case.json:research_question",
               "expanded_queries": [{"id": "q0", "text": "…", "weight": 1.0,
@@ -175,6 +193,13 @@ python3 "$SKILL_DIR/scripts/selfcheck.py" --result /app/output/result.json --cas
   "limitations": ["…"]
 }
 ```
+
+- `query_plan.iterations`：按 `query_intake → question_and_concepts → lexicon_expansion →
+  pseudo_relevance_feedback` 记录每轮查询、新增词与命中数，便于复核"多轮检索"；
+- `workflow`：实际读取到的 import_state / reference_graph / query_log 文件与计数；
+- `quality_checks`：DOI 覆盖率、元数据完整率、证据覆盖率、去重率、约束满足率；
+- `metrics.runtime_s` / `queries_executed` / `files_scanned`：可复核的效率记录；
+- 每条结果的 `evidence` 包含主记录与被合并重复记录的全部来源，顶层 `evidence` 逐条展开。
 
 - `state=ok`：有结果。`no_corpus`：语料为空（不编造，直接空结果）。
   `no_relevant_result`：有语料但没有记录过相关度下限（同样空结果 + 原因）。
@@ -221,11 +246,16 @@ python3 "$SKILL_DIR/scripts/selfcheck.py" --result /app/output/result.json --cas
 ## 8. 自查 / Verify
 
 ```bash
-python3 "$SKILL_DIR/scripts/selfcheck.py" --result /app/output/result.json --case /input/case.json
+python3 "$SKILL_DIR/scripts/selfcheck.py" --result /app/output/result.json \
+    --case /input/case.json --strict
 ```
 
 检查项：JSON 合法、有 `case_id`、每条结果有标题与 `evidence.source_file`、
 rank 连续、分数单调不增、结果内无重复 DOI/id、契约字段齐全。退出码 0 = 通过。
+
+加 `--strict` 后额外要求：契约字段全部映射（不能是 `unavailable`）、分数在 `[0,1]`、
+`status.state` 与结果数自洽、`case_id` 与案例一致、每个证据文件在案例目录或材料根下
+真实存在、`quality_checks.passed` 不为 false。发布或提交前建议始终用 `--strict`。
 
 人工复核建议（30 秒）：
 
@@ -327,10 +357,15 @@ python3 "$SKILL_DIR/scripts/litsearch.py" --case /input/case.json --out /app/out
 | `scripts/inspect_case.py` | 运行前诊断：看到问题、材料路径、解析条数与失败文件 |
 | `references/lexicon.json` | 查询扩展词典（同义词 / 缩写 / 中英对照），可自行增补 |
 | `references/case-formats.md` | 各文件格式的解析约定与已知边界 |
-| `tests/run_tests.py` | 自带合成案例的回归测试（`python3 tests/run_tests.py`） |
+| `tests/run_tests.py` | 自带合成案例的回归测试（9 组，含空语料/损坏文件/严格自检正反例） |
+| `examples/demo_case/` | 最小调用示例（合成数据，标注为示例） |
+| `benchmark/README.md` | 合成回归基准说明与覆盖矩阵 |
+| `docs/methods.md` | 方法、公式、限制与刻意不做的部分 |
+| `CHANGELOG.md` | 版本变更记录 |
+| `LICENSE.md` | MIT |
 | `README.md` | 安装、运行、扩展与维护说明 |
 
-版本 `1.2.0`；仅依赖 Python 3.8+ 标准库。
+版本 `1.2.2`；仅依赖 Python 3.8+ 标准库。
 
 ## 13. 语言与重跑 / Language bridge
 

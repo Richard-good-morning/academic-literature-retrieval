@@ -184,6 +184,90 @@ def main():
     if "year constraint" not in log:
         failures.append("case E did not record why the pre-2020 record was filtered")
 
+    # ---------- case F: organizer workflow files + new audit fields ----------
+    case_f = tmp / "f"
+    write(case_f / "case.json", json.dumps({
+        "case_id": "test-f",
+        "research_question": "Do graph neural networks beat descriptor models for molecular property prediction?",
+        "materials": ["../a/materials"],
+        "output_contract": {"fields": ["case_id", "candidates", "query_plan",
+                                       "workflow", "quality_checks", "evidence", "status"]},
+    }))
+    write(case_f / "import_state.json", json.dumps({
+        "imported": 3, "skipped": 1, "failed": 1,
+        "items": [{"id": "10.5555/t.001", "status": "imported"},
+                  {"id": "10.5555/t.009", "status": "failed"}],
+    }))
+    write(case_f / "reference_graph.json", json.dumps({
+        "edges": [{"source": "10.5555/t.001", "target": "10.5555/t.003"}]
+    }))
+    write(case_f / "query_log.jsonl",
+          '{"query": "message passing molecular property", "round": 1}\n'
+          '{"query": "descriptor baselines", "round": 2}\n')
+    code, out = run("litsearch.py", "--case", case_f / "case.json", "--out", case_f / "out")
+    res = json.loads((case_f / "out" / "result.json").read_text(encoding="utf-8"))
+    if code != 0:
+        failures.append(f"case F exited {code}: {out[-400:]}")
+    if res.get("_contract_coverage", {}).get("coverage", 0) < 1.0:
+        failures.append("case F contract coverage below 100%")
+    wf = res.get("workflow") or {}
+    if wf.get("reference_graph_edges") != 1:
+        failures.append(f"case F did not read the reference graph: {wf!r}")
+    counts = (wf.get("import_state") or {}).get("counts") or {}
+    if counts.get("failed") != 1 or counts.get("skipped") != 1:
+        failures.append(f"case F import state counts wrong: {counts!r}")
+    qp = res.get("query_plan") or {}
+    if not isinstance(qp, dict) or not qp.get("iterations"):
+        failures.append("case F query_plan went missing its iterations")
+    qc = res.get("quality_checks") or {}
+    if not qc.get("passed"):
+        failures.append(f"case F quality checks did not pass: {qc!r}")
+    if not all(c.get("evidence") for c in res.get("candidates") or []):
+        failures.append("case F left a candidate without evidence")
+    if len(res.get("evidence") or []) < len(res.get("candidates") or []):
+        failures.append("case F evidence index is shorter than the candidate list")
+
+    # ---------- case G: corrupt corpus only ----------
+    case_g = tmp / "g"
+    write(case_g / "case.json", json.dumps({
+        "case_id": "test-g",
+        "research_question": "graph neural networks molecular property",
+        "materials": ["materials"],
+    }))
+    write(case_g / "materials/broken.json", "{ this is not json")
+    write(case_g / "materials/also_broken.json", "[1, 2,")
+    code, out = run("litsearch.py", "--case", case_g / "case.json", "--out", case_g / "out")
+    res = json.loads((case_g / "out" / "result.json").read_text(encoding="utf-8"))
+    if code != 0:
+        failures.append(f"case G exited {code}: {out[-300:]}")
+    if res.get("status", {}).get("state") != "no_corpus":
+        failures.append(f"case G should be no_corpus, got {res.get('status')!r}")
+    if not res.get("status", {}).get("errors"):
+        failures.append("case G did not report the unreadable files")
+    if res.get("results"):
+        failures.append("case G invented results from a corrupt corpus")
+
+    # ---------- case H: strict selfcheck accepts a clean result ----------
+    case_f_missing = not (case_f / "out" / "result.json").is_file()
+    if case_f_missing:
+        failures.append("case F result missing before strict selfcheck")
+    else:
+        code, out = run("selfcheck.py", "--result", case_f / "out" / "result.json",
+                        "--case", case_f / "case.json", "--strict")
+        if code != 0:
+            failures.append(f"strict selfcheck rejected a clean result: {out[-400:]}")
+
+        # ---------- case I: strict selfcheck rejects a broken evidence path ----------
+        tampered = json.loads((case_f / "out" / "result.json").read_text(encoding="utf-8"))
+        tampered["candidates"][0]["evidence"][0]["source_file"] = "materials/does-not-exist.json"
+        write(case_f / "out" / "tampered.json", json.dumps(tampered, ensure_ascii=False))
+        code, out = run("selfcheck.py", "--result", case_f / "out" / "tampered.json",
+                        "--case", case_f / "case.json", "--strict")
+        if code == 0:
+            failures.append("strict selfcheck accepted an evidence path that does not exist")
+        elif "missing file" not in out:
+            failures.append(f"strict selfcheck failed for the wrong reason: {out[-300:]}")
+
     print()
     if failures:
         for f in failures:

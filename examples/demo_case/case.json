@@ -1,0 +1,9 @@
+{
+  "case_id": "demo-001",
+  "research_question": "How do graph neural networks improve molecular property prediction compared with descriptor-based models?",
+  "materials": ["materials"],
+  "constraints": {"top_k": 3},
+  "output_contract": {
+    "fields": ["case_id", "candidates", "query_plan", "evidence", "coverage", "status", "quality_checks"]
+  }
+}
